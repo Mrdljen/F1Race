@@ -1,0 +1,8 @@
+{
+  "name": "Apex Principal",
+  "description": "Single-player premier open-wheel motorsport management simulation featuring 20 Hz deterministic race physics, open R&D engineering, Cost Cap governance, and multi-season career progression.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
