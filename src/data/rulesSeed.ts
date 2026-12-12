@@ -1,0 +1,40 @@
+import { RuleProposal } from '../types';
+
+export const INITIAL_RULE_PROPOSALS: RuleProposal[] = [
+  {
+    id: 'rule_2027_aero',
+    title: 'Active Front Wing Flap & Narrow Floor Regulation',
+    description: 'World Motorsport Council proposes reducing underfloor Venturi suction by 14% while permitting active straight-line aero efficiency.',
+    category: 'TECHNICAL',
+    impactSummary: 'Reduces Underfloor expertise by 14% at winter reset; rewards teams starting early Research.',
+    votesFor: 0,
+    votesAgainst: 0,
+    playerVote: null,
+    resolved: false,
+    passed: null,
+  },
+  {
+    id: 'rule_2027_points',
+    title: 'Expand Championship Points to Top 12 Finishers',
+    description: 'Sporting Working Group proposes awarding points down to P12 (25-18-15-12-10-8-6-5-4-3-2-1) to reward midfield battles.',
+    category: 'SPORTING',
+    impactSummary: 'Lower midfield & backmarker teams gain stronger prize-money equity.',
+    votesFor: 0,
+    votesAgainst: 0,
+    playerVote: null,
+    resolved: false,
+    passed: null,
+  },
+  {
+    id: 'rule_2027_cap',
+    title: 'Cost Cap Inflation Index (+$5M Ceiling)',
+    description: 'Finance Panel proposes raising the annual Cost Cap ceiling from $135M to $140M to offset composite material inflation.',
+    category: 'FINANCIAL',
+    impactSummary: 'Expands R&D headroom by $5M for well-funded constructors.',
+    votesFor: 0,
+    votesAgainst: 0,
+    playerVote: null,
+    resolved: false,
+    passed: null,
+  },
+];
