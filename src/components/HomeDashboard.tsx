@@ -1,12 +1,13 @@
-import React from 'react';
-import { ArrowRight, CheckCircle2, Mail, Newspaper, Sparkles } from 'lucide-react';
-import { getProgressionUnlocks } from '../engine/economy';
-import { CareerState, GameScreen, InboxChoice, InboxMessage } from '../types/game';
+import React, { useState } from 'react';
+import { AlertTriangle, ArrowRight, CheckCircle2, Mail, Newspaper, Sparkles, Wrench } from 'lucide-react';
+import { getPartWearWarnings, getProgressionUnlocks } from '../engine/economy';
+import { AeroPartType, CareerState, GameScreen, InboxChoice, InboxMessage } from '../types/game';
 
 interface HomeDashboardProps {
   career: CareerState;
   onResolveInboxChoice: (messageId: string, choice: InboxChoice) => void;
   onNavigate: (screen: GameScreen) => void;
+  onOrderAdvanceSpares?: (partType: AeroPartType, units?: number) => string | null;
   onDismissOnboarding: () => void;
 }
 
@@ -21,11 +22,14 @@ export const HomeDashboard: React.FC<HomeDashboardProps> = ({
   career,
   onResolveInboxChoice,
   onNavigate,
+  onOrderAdvanceSpares,
   onDismissOnboarding,
 }) => {
+  const [spareNotice, setSpareNotice] = useState<string | null>(null);
   const playerTeam = career.teams.find((t) => t.id === career.playerTeamId)!;
   const unlocks = getProgressionUnlocks(career);
   const teamDrivers = career.drivers.filter((d) => d.teamId === playerTeam.id && d.contractType === 'MAIN');
+  const wearWarnings = getPartWearWarnings(playerTeam);
   const nextRaceDay = career.raceDayIndices[career.currentRoundIndex] ?? career.dayOfYear;
   const daysToRace = Math.max(0, nextRaceDay - career.dayOfYear);
   const nextCircuit = career.circuits.find((c) => c.id === career.calendar[career.currentRoundIndex]) ?? career.circuits[0];
@@ -190,7 +194,7 @@ export const HomeDashboard: React.FC<HomeDashboardProps> = ({
                     <h3 className="mt-1 text-base font-semibold text-[#F4F6F9]">{msg.subject}</h3>
                   </div>
                   {msg.targetScreen &&
-                    !(msg.targetScreen === 'CARS' && !unlocks.canAccessF1RnD) &&
+                    !(msg.targetScreen === 'CARS' && !unlocks.canAccessF1RnD && msg.category !== 'ENGINEERING') &&
                     !(msg.targetScreen === 'FACILITIES' && !unlocks.canAccessFacilitiesOps) && (
                     <button
                       type="button"
@@ -266,6 +270,71 @@ export const HomeDashboard: React.FC<HomeDashboardProps> = ({
                   </div>
                 </div>
               ))}
+            </div>
+          </section>
+
+          {/* Car Readiness & Spare Parts Alerts */}
+          <section className="border border-[#232B3A] bg-[#141923]">
+            <div className="flex items-center justify-between border-b border-[#232B3A] px-5 py-3.5">
+              <div className="flex items-center gap-2">
+                {wearWarnings.length > 0 ? (
+                  <AlertTriangle className="h-4 w-4 text-[#FFB800]" aria-hidden="true" />
+                ) : (
+                  <Wrench className="h-4 w-4 text-[#00D26A]" aria-hidden="true" />
+                )}
+                <h2 className="font-display text-xl font-semibold">Part Wear &amp; Spares</h2>
+              </div>
+              <button
+                type="button"
+                onClick={() => onNavigate('CARS')}
+                className="text-xs text-[#00E5FF] hover:underline"
+              >
+                Open Garage
+              </button>
+            </div>
+            <div className="p-4 space-y-2.5 text-xs">
+              {spareNotice && (
+                <div className="border border-[#00D26A] bg-[#00D26A]/10 px-3 py-2 text-[#00D26A]">
+                  {spareNotice}
+                </div>
+              )}
+              {wearWarnings.length === 0 ? (
+                <div className="border border-[#232B3A] bg-[#0B0E14] p-3 text-[#8E9BAE]">
+                  All fitted components on Car 1 and Car 2 are above 45% condition with sufficient spares.
+                </div>
+              ) : (
+                wearWarnings.slice(0, 4).map((w) => (
+                  <div
+                    key={w.partId}
+                    className={`border p-3 flex items-center justify-between gap-2 ${
+                      w.severity === 'CRITICAL'
+                        ? 'border-[#FF2E4C]/60 bg-[#FF2E4C]/10'
+                        : 'border-[#FFB800]/50 bg-[#FFB800]/10'
+                    }`}
+                  >
+                    <div>
+                      <div className="font-semibold text-[#F4F6F9]">
+                        Car {w.carSlot} · {w.specName}
+                      </div>
+                      <div className="text-[#CBD5E1]">
+                        {w.conditionPct}% cond · {w.racesLeft} races left · {w.sparesInStock} spare(s) in stock
+                      </div>
+                    </div>
+                    {onOrderAdvanceSpares && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const err = onOrderAdvanceSpares(w.partType, 2);
+                          setSpareNotice(err ?? `Queued 2 Advance ${w.partType.replace('_', ' ')} spares.`);
+                        }}
+                        className="min-h-[32px] shrink-0 border border-[#00E5FF] bg-[#0B0E14] px-2.5 py-1 text-[11px] font-semibold text-[#00E5FF] hover:bg-[#00E5FF] hover:text-[#0B0E14]"
+                      >
+                        Order 2 Spares
+                      </button>
+                    )}
+                  </div>
+                ))
+              )}
             </div>
           </section>
 

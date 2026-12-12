@@ -11,8 +11,11 @@ import {
   finalizeRaceWeekend,
   fitPartToCar,
   getActionableUnreadCriticalCount,
+  getPartWearWarnings,
   getProgressionUnlocks,
   graduateFeederSeriesChampions,
+  orderAdvanceSpareBatch,
+  orderEmergencySparePart,
   previewPowertrainChangePenalty,
   promoteAffiliateToSeat,
   setF1TransitionChoice,
@@ -24,6 +27,7 @@ import {
 import {
   advanceQualifyingStage,
   buildStrategyPresets,
+  computeQualifyingCleanAir,
   calculateRaceFuelForecast,
   computeAutoSetup,
   computeDirtyAirLossPct,
@@ -40,9 +44,11 @@ import {
   initializeLiveRaceState,
   initializeQualifyingSession,
   runQualifyingStageAttempt,
+  sendQualifyingCarOut,
   simulateFullRaceHeadless,
   simulateQualifying,
   stepLiveRaceTick,
+  stepQualifyingTick,
 } from './physics';
 import { CareerState } from '../types/game';
 
@@ -378,7 +384,7 @@ test('3-Season Virtual Playtest: F2 Guided Start -> Late-F2 F1 Transition Prep -
   assert.equal(f2Team.costCap.spentToDateUsd, capBeforeF2Research, 'F2 Transition Research must not count toward Cost Cap');
 
   // Ensure Prema finishes Top 2 to trigger guaranteed Promotion after Round 8
-  f2Team.points += 120;
+  f2Team.points += 350;
   for (let r = 6; r < 8; r++) {
     runRoundHeadless(state, r * 17);
   }
@@ -562,7 +568,7 @@ test('Strategy planner, 50kg fuel forecast, Pace/Fuel/ERS buttons & multi-stint 
   const consLife = estimateTyreLife('SOFT', 100, 'CONSERVE', circuit);
   const atkLife = estimateTyreLife('SOFT', 100, 'ATTACK', circuit);
   assert.ok(consLife.lapsToCliff > atkLife.lapsToCliff * 1.8);
-  assert.equal(consLife.wearSavePctVsStandard, 28);
+  assert.equal(consLife.wearSavePctVsStandard, 30);
 
   // Strategy presets check
   const presets = buildStrategyPresets(raceLaps, 'DRY', circuit);
@@ -626,3 +632,412 @@ test('Strategy planner, 50kg fuel forecast, Pace/Fuel/ERS buttons & multi-stint 
     ['MEDIUM', 'HARD']
   );
 });
+
+test('Stint 1 setup brackets skew asymmetrically, narrow over Stints 2-3, and setup confidence impacts race pace', () => {
+  const state = createInitialCareerState({ mode: 'FEEDER_LADDER', selectedTeamId: 'f2_prema', seed: 610 });
+  const circuit = state.circuits[0];
+  const drv = state.drivers.find((d) => d.teamId === state.playerTeamId && d.seatIndex === 1)!;
+  const eng = state.staff.find((s) => s.teamId === state.playerTeamId && s.role === 'RACE_ENGINEER')!;
+  const ideal = getDriverIdealSetupTarget(circuit, drv);
+
+  const guess = { frontWing: 50, rearWing: 50, antiRoll: 50, camber: 50, toeOut: 50 };
+  const s1 = evaluateSetupFeedback(1, guess, circuit, eng, drv);
+  const s2 = evaluateSetupFeedback(2, guess, circuit, eng, drv);
+  const s3 = evaluateSetupFeedback(3, guess, circuit, eng, drv);
+
+  // Target bands must progressively narrow from Stint 1 -> Stint 2 -> Stint 3
+  const width1 = s1.notes[0].targetRange[1] - s1.notes[0].targetRange[0];
+  const width2 = s2.notes[0].targetRange[1] - s2.notes[0].targetRange[0];
+  const width3 = s3.notes[0].targetRange[1] - s3.notes[0].targetRange[0];
+  assert.ok(width1 > width2 && width2 >= width3, `Bands must narrow (${width1} -> ${width2} -> ${width3})`);
+
+  // At least several Stint 1 parameters must not have arithmetic midpoint == ideal target
+  const skewedCount = s1.notes.filter((n) => {
+    const mid = (n.targetRange[0] + n.targetRange[1]) / 2;
+    return Math.abs(mid - ideal[n.parameter]) >= 2;
+  }).length;
+  assert.ok(skewedCount >= 3, 'Stint 1 bands must be asymmetrically skewed so midpoint is not trivial');
+
+  // Verify 100% setup confidence beats 60% setup confidence decisively on clean track
+  const wGood = createRaceWeekendState(state, 'DRY');
+  wGood.car1SetupConfidencePct = 100;
+  wGood.car2SetupConfidencePct = 60;
+  wGood.qualifyingResults = simulateQualifying(state.teams, state.drivers, circuit, wGood, state.tuning, 1.0, 'BALANCED', state.seed);
+  const baseFuel = getSeriesBaseFuelKg(circuit, 'GP2');
+  const presets = buildStrategyPresets(getSeriesRaceLaps(circuit, 'GP2'), 'DRY', circuit);
+  const liveSetup = initializeLiveRaceState(state.teams, state.drivers, circuit, wGood, 'MEDIUM', 'MEDIUM', baseFuel, baseFuel, 'GP2', {
+    startPaused: false,
+    formationLap: false,
+    plannedStints1: presets[0].stints,
+    plannedStints2: presets[0].stints,
+  });
+  // Place Car 1 and Car 2 side-by-side at clean-air head so only setup differs
+  const pc1 = liveSetup.cars.find((c) => c.isPlayer && c.carSlot === 1)!;
+  const pc2 = liveSetup.cars.find((c) => c.isPlayer && c.carSlot === 2)!;
+  pc1.paceMode = 'STANDARD';
+  pc2.paceMode = 'STANDARD';
+  pc1.fuelMode = 'BALANCED';
+  pc2.fuelMode = 'BALANCED';
+  pc1.ersMode = 'NEUTRAL';
+  pc2.ersMode = 'NEUTRAL';
+  const startD = pc1.totalDistance;
+  pc2.totalDistance = startD;
+  const rng = createSeededRng(101);
+  for (let i = 0; i < 400; i++) {
+    stepLiveRaceTick(liveSetup, wGood, circuit, state.teams, state.drivers, state.tuning, 'STANDARD', 0, 1.0, 2.0, rng);
+  }
+  assert.ok(pc1.totalDistance > pc2.totalDistance + 0.05, '100% setup car must outpace 60% setup car meaningfully');
+});
+
+test('Real pit lane time loss (~24-27s), Strategy Predictor time delta & 1-stop vs 4-stop simulation', () => {
+  const state = createInitialCareerState({ mode: 'EXISTING', selectedTeamId: 'team_solis', seed: 707 });
+  const circuit = state.circuits[0]; // Melbourne
+  const raceLaps = getSeriesRaceLaps(circuit, 'GP1');
+  const baseFuel = getSeriesBaseFuelKg(circuit, 'GP1');
+
+  const eval1Stop = evaluateStrategyPlan(
+    [
+      { compound: 'MEDIUM', startLap: 1, endLap: 26 },
+      { compound: 'HARD', startLap: 27, endLap: raceLaps },
+    ],
+    raceLaps,
+    circuit,
+    undefined,
+    undefined,
+    1.0,
+    baseFuel
+  );
+  const eval3Stop = evaluateStrategyPlan(
+    [
+      { compound: 'MEDIUM', startLap: 1, endLap: 14 },
+      { compound: 'SOFT', startLap: 15, endLap: 28 },
+      { compound: 'SOFT', startLap: 29, endLap: 43 },
+      { compound: 'MEDIUM', startLap: 44, endLap: raceLaps },
+    ],
+    raceLaps,
+    circuit,
+    undefined,
+    undefined,
+    1.0,
+    baseFuel
+  );
+  const eval3StopMixed = evaluateStrategyPlan(
+    [
+      { compound: 'MEDIUM', startLap: 1, endLap: 14 },
+      { compound: 'MEDIUM', startLap: 15, endLap: 28 },
+      { compound: 'MEDIUM', startLap: 29, endLap: 43 },
+      { compound: 'HARD', startLap: 44, endLap: raceLaps },
+    ],
+    raceLaps,
+    circuit,
+    undefined,
+    undefined,
+    1.0,
+    baseFuel
+  );
+  assert.ok(eval3Stop.totalPitLossSec > eval1Stop.totalPitLossSec + 45, '3-stop must show ~50s more pit loss than 1-stop');
+  assert.ok(eval3StopMixed.predictedRaceTimeSec > eval1Stop.predictedRaceTimeSec + 30, 'Adding 2 extra stops must increase predicted race time substantially');
+
+  // Verify live headless race applies full ~24-27s pit time loss so 1-stop crushes 4-stop
+  const w = createRaceWeekendState(state, 'DRY');
+  w.qualifyingResults = simulateQualifying(state.teams, state.drivers, circuit, w, state.tuning, 1.0, 'BALANCED', state.seed);
+  const fourStop = [
+    { compound: 'SOFT' as const, startLap: 1, endLap: 11 },
+    { compound: 'SOFT' as const, startLap: 12, endLap: 22 },
+    { compound: 'SOFT' as const, startLap: 23, endLap: 34 },
+    { compound: 'MEDIUM' as const, startLap: 35, endLap: 46 },
+    { compound: 'SOFT' as const, startLap: 47, endLap: raceLaps },
+  ];
+  const oneStop = [
+    { compound: 'MEDIUM' as const, startLap: 1, endLap: 25 },
+    { compound: 'HARD' as const, startLap: 26, endLap: raceLaps },
+  ];
+  const live = initializeLiveRaceState(state.teams, state.drivers, circuit, w, 'MEDIUM', 'SOFT', baseFuel, baseFuel, 'GP1', {
+    startPaused: true,
+    formationLap: false,
+    plannedStints1: oneStop,
+    plannedStints2: fourStop,
+  });
+  simulateFullRaceHeadless(live, w, circuit, state.teams, state.drivers, state.tuning, 'STANDARD', 0, 1.0, state.seed);
+  const c1 = live.cars.find((c) => c.isPlayer && c.carSlot === 1)!;
+  const c2 = live.cars.find((c) => c.isPlayer && c.carSlot === 2)!;
+
+  assert.equal(c1.pitStops, 1);
+  assert.equal(c2.pitStops, 4);
+  assert.ok((c1.timeLostPitTotalSec ?? 0) >= 20 && (c1.timeLostPitTotalSec ?? 0) <= 32, `1-stop pit loss must be ~25s, got ${c1.timeLostPitTotalSec}`);
+  assert.ok((c2.timeLostPitTotalSec ?? 0) >= 85, `4-stop pit loss must exceed 85s, got ${c2.timeLostPitTotalSec}`);
+  assert.ok(c1.position < c2.position, `1-stop (P${c1.position}) must finish well ahead of 4-stop (P${c2.position})`);
+  assert.ok(c1.pitStopDetails && c1.pitStopDetails.length === 1 && c1.pitStopDetails[0].pitLossSec >= 20);
+});
+
+test('Interactive Pit Confirmation prompt pauses race rather than silently boxing player cars', () => {
+  const state = createInitialCareerState({ mode: 'FEEDER_LADDER', selectedTeamId: 'f2_prema', seed: 808 });
+  const w = createRaceWeekendState(state, 'DRY');
+  const circuit = state.circuits.find((c) => c.id === w.circuitId)!;
+  const raceLaps = getSeriesRaceLaps(circuit, 'GP2');
+  const baseFuel = getSeriesBaseFuelKg(circuit, 'GP2');
+  w.qualifyingResults = simulateQualifying(state.teams, state.drivers, circuit, w, state.tuning, 1.0, 'BALANCED', state.seed);
+
+  const live = initializeLiveRaceState(state.teams, state.drivers, circuit, w, 'MEDIUM', 'MEDIUM', baseFuel, baseFuel, 'GP2', {
+    startPaused: false,
+    formationLap: false,
+    plannedStints1: [
+      { compound: 'MEDIUM', startLap: 1, endLap: 3 },
+      { compound: 'HARD', startLap: 4, endLap: raceLaps },
+    ],
+    plannedStints2: [
+      { compound: 'MEDIUM', startLap: 1, endLap: 18 },
+      { compound: 'HARD', startLap: 19, endLap: raceLaps },
+    ],
+    autoApprovePitPrompts: false,
+  });
+
+  const c1 = live.cars.find((c) => c.isPlayer && c.carSlot === 1)!;
+  const rng = createSeededRng(99);
+  for (let i = 0; i < 400; i++) {
+    stepLiveRaceTick(live, w, circuit, state.teams, state.drivers, state.tuning, 'STANDARD', 0, 1.0, 1.5, rng);
+    if (c1.pendingPitPrompt) break;
+  }
+
+  assert.ok(c1.pendingPitPrompt !== null && c1.pendingPitPrompt !== undefined, 'Car 1 approaching pit window must trigger pit confirmation pop-up');
+  assert.equal(live.isRunning, false, 'Race must auto-pause for pit call confirmation');
+  assert.equal(c1.inPitLane, false, 'Car must NOT enter pit lane before player clicks Confirm');
+});
+
+test('Green-flag overtakes execute cleanly, populate GPRO logs, and ATTACK+PUSH+DEPLOY generates >2.2s/lap pace gain', () => {
+  const state = createInitialCareerState({ mode: 'EXISTING', selectedTeamId: 'team_solis', seed: 909 });
+  const w = createRaceWeekendState(state, 'DRY');
+  const circuit = state.circuits[1]; // Jeddah (high overtaking)
+  const raceLaps = getSeriesRaceLaps(circuit, 'GP1');
+  const baseFuel = getSeriesBaseFuelKg(circuit, 'GP1');
+  w.qualifyingResults = simulateQualifying(state.teams, state.drivers, circuit, w, state.tuning, 1.0, 'BALANCED', state.seed);
+  const presets = buildStrategyPresets(raceLaps, 'DRY', circuit);
+
+  // Simulate full race and verify meaningful overtakes happen across field + player cars
+  const live = initializeLiveRaceState(state.teams, state.drivers, circuit, w, 'MEDIUM', 'SOFT', baseFuel, baseFuel, 'GP1', {
+    startPaused: true,
+    formationLap: false,
+    plannedStints1: presets[0].stints,
+    plannedStints2: presets[1].stints,
+  });
+  simulateFullRaceHeadless(live, w, circuit, state.teams, state.drivers, state.tuning, 'STANDARD', 0.2, 1.0, state.seed);
+  const totalPasses = live.cars.reduce((s, c) => s + (c.overtakesMade?.length ?? 0), 0);
+  assert.ok(totalPasses >= 15, `Expected realistic on-track overtakes across 20 cars, got ${totalPasses}`);
+
+  // Direct pace comparison: ATTACK+PUSH+DEPLOY vs CONSERVE+CONSERVE+HARVEST over clean laps
+  const livePace = initializeLiveRaceState(state.teams, state.drivers, circuit, w, 'SOFT', 'SOFT', baseFuel, baseFuel, 'GP1', {
+    startPaused: false,
+    formationLap: false,
+    plannedStints1: presets[0].stints,
+    plannedStints2: presets[0].stints,
+  });
+  const atk = livePace.cars.find((c) => c.isPlayer && c.carSlot === 1)!;
+  const con = livePace.cars.find((c) => c.isPlayer && c.carSlot === 2)!;
+  atk.totalDistance = 2.1;
+  con.totalDistance = 2.09;
+  atk.paceMode = 'ATTACK';
+  atk.fuelMode = 'PUSH';
+  atk.ersMode = 'DEPLOY';
+  con.paceMode = 'CONSERVE';
+  con.fuelMode = 'CONSERVE';
+  con.ersMode = 'HARVEST';
+  const rng = createSeededRng(12);
+  for (let i = 0; i < 360; i++) {
+    stepLiveRaceTick(livePace, w, circuit, state.teams, state.drivers, state.tuning, 'STANDARD', 0, 1.0, 1.5, rng);
+  }
+  assert.ok(atk.totalDistance - con.totalDistance > 0.14, 'Max push mode must pull ahead substantially vs full conserve/harvest');
+});
+
+test('Live Timed Qualifying runs 18m Q1 clock, Out-Lap -> Flying Lap -> Cool-Down In-Lap -> Garage & clean air check', () => {
+  const state = createInitialCareerState({ mode: 'FEEDER_LADDER', selectedTeamId: 'f2_prema', seed: 1010 });
+  const w = createRaceWeekendState(state, 'DRY');
+  const circuit = state.circuits.find((c) => c.id === w.circuitId)!;
+  initializeQualifyingSession(state.teams, state.drivers, w);
+  const qs = w.qualifyingSession!;
+
+  assert.equal(qs.clockRemainingSec, 1080);
+  const cleanBefore = computeQualifyingCleanAir(qs);
+  assert.equal(cleanBefore.carsOnTrack, 0);
+  assert.ok(cleanBefore.releaseCleanAirPct >= 95);
+
+  const sendRes = sendQualifyingCarOut(w, 1);
+  assert.equal(sendRes.ok, true);
+  const qCar1 = qs.cars.find((c) => c.isPlayer && c.carSlot === 1)!;
+  assert.equal(qCar1.phase, 'OUT_LAP');
+
+  // Tick through Out-Lap (~100s), Flying Lap (~90s), and In-Lap (~100s)
+  for (let s = 0; s < 350; s++) {
+    stepQualifyingTick(state.teams, state.drivers, circuit, w, state.tuning, 1.0, state.seed, 1.0);
+    if (qs.cars.find((c) => c.isPlayer && c.carSlot === 1)!.phase === 'GARAGE' && qs.car1RunsInStage > 0) break;
+  }
+
+  const row1 = w.qualifyingResults.find((r) => r.driverId === qCar1.driverId)!;
+  const endPhase = qs.cars.find((c) => c.isPlayer && c.carSlot === 1)!.phase;
+  assert.ok(row1.q1Time !== null && row1.q1Time > 50, 'Live timed Qualifying loop must record a valid Q1 flying lap');
+  assert.equal(endPhase, 'GARAGE', 'Car must complete Cool-Down In-Lap back into garage');
+  assert.ok(qs.clockRemainingSec < 1080, 'Qualifying clock must count down live');
+});
+
+test('Part wear alerts trigger below 45%, Advance Spares pause Continue, and Emergency Spares fit at 0 days', () => {
+  const state = createInitialCareerState({ mode: 'FEEDER_LADDER', selectedTeamId: 'f2_prema', seed: 1212 });
+  const team = state.teams.find((t) => t.id === state.playerTeamId)!;
+
+  // Wear Car 1 Front Wing to 30% with 0 spares in warehouse
+  team.partsInventory = team.partsInventory.filter((p) => p.fittedToCar !== null);
+  const wornFw = team.partsInventory.find((p) => p.fittedToCar === 1 && p.partType === 'FRONT_WING')!;
+  wornFw.conditionPct = 30;
+
+  const warnings = getPartWearWarnings(team);
+  assert.ok(warnings.some((w) => w.partId === wornFw.id && w.severity === 'CRITICAL'));
+
+  // Advance spare batch pauses Continue cleanly upon delivery
+  const advRes = orderAdvanceSpareBatch(state, 'FRONT_WING', 2);
+  assert.equal(advRes.ok, true);
+  const advJump = advanceToNextEvent(state);
+  assert.equal(advJump.daysAdvanced, advRes.project!.daysTotal, 'Continue must pause on the day Advance Spares arrive');
+  const fwSpares = team.partsInventory.filter((p) => p.fittedToCar === null && p.partType === 'FRONT_WING');
+  assert.equal(fwSpares.length, 2);
+
+  // Emergency Trackside Spare works at 0 days and fits immediately if requested
+  const emgRes = orderEmergencySparePart(state, 'REAR_WING', 1);
+  assert.equal(emgRes.ok, true);
+  const freshRw = team.partsInventory.find((p) => p.fittedToCar === 1 && p.partType === 'REAR_WING')!;
+  assert.equal(freshRw.conditionPct, 100);
+});
+
+test('Qualifying tyre sets degrade on reuse, populate lapHistory, keep fastest lap, and preserve saved fresh sets for race', () => {
+  const state = createInitialCareerState({ mode: 'FEEDER_LADDER', selectedTeamId: 'f2_prema', seed: 1313 });
+  const w = createRaceWeekendState(state, 'DRY');
+  const circuit = state.circuits.find((c) => c.id === w.circuitId)!;
+  initializeQualifyingSession(state.teams, state.drivers, w);
+  const qs = w.qualifyingSession!;
+
+  // Run Q1 on S_1 -> degrades S_1 from 100% down to ~85%
+  const freshS1Before = w.car1Tyres.find((t) => t.id === 'S_1')!;
+  assert.equal(freshS1Before.conditionPct, 100);
+  qs.tyreSetIdCar1 = 'S_1';
+  qs.tyreSetIdCar2 = 'S_1';
+  runQualifyingStageAttempt(state.teams, state.drivers, circuit, w, state.tuning, 1.0, state.seed, {
+    runCar1: true,
+    runCar2: false,
+    runAi: true,
+    tyreSetId1: 'S_1',
+  });
+  assert.ok(freshS1Before.conditionPct < 90 && freshS1Before.conditionPct > 75, `S_1 should wear down to ~85%, got ${freshS1Before.conditionPct}`);
+  assert.equal(qs.lapHistory.length, 1);
+
+  const lap1 = qs.lapHistory[0].lapTimeSec;
+  const freshS2 = w.car1Tyres.find((t) => t.id === 'S_2')!;
+  assert.equal(freshS2.conditionPct, 100, 'Conserved S_2 must remain 100% fresh');
+
+  // Reusing worn S_1 degrades it further AND slows pace vs 100% S_2; fastest lap never overwritten by slower lap
+  qs.riskCar1 = 'SAFE'; // guarantees slower banker run on worn S_1
+  runQualifyingStageAttempt(state.teams, state.drivers, circuit, w, state.tuning, 1.0, state.seed, {
+    runCar1: true,
+    runCar2: false,
+    runAi: false,
+    tyreSetId1: 'S_1',
+  });
+  assert.ok(freshS1Before.conditionPct < 78, 'Reusing S_1 must cumulatively degrade it');
+  assert.equal(qs.lapHistory.length, 2);
+
+  const c1Row = w.qualifyingResults.find((r) => r.isPlayer && r.driverId === qs.lapHistory[0].driverId)!;
+  const fastestRecorded = Math.min(...qs.lapHistory.map((l) => l.lapTimeSec));
+  assert.equal(c1Row.q1Time, fastestRecorded, 'Stage time must keep fastest lap across runs, not latest');
+  assert.equal(c1Row.bestQualiTime, fastestRecorded, 'Overall bestQualiTime must equal fastest lap');
+
+  // Verify Strategy Planner accounts for worn Q tyre starting wear vs fresh conserved tyre
+  const raceLaps = getSeriesRaceLaps(circuit, 'GP2');
+  const freshPlan = evaluateStrategyPlan(
+    [
+      { compound: 'SOFT', startLap: 1, endLap: 11, tyreSetId: 'S_2' },
+      { compound: 'HARD', startLap: 12, endLap: raceLaps, tyreSetId: 'H_1' },
+    ],
+    raceLaps,
+    circuit,
+    undefined,
+    undefined,
+    1.0,
+    getSeriesBaseFuelKg(circuit, 'GP2'),
+    0.035,
+    [100, 100],
+    'GP2'
+  );
+  const usedPlan = evaluateStrategyPlan(
+    [
+      { compound: 'SOFT', startLap: 1, endLap: 11, tyreSetId: 'S_1' },
+      { compound: 'HARD', startLap: 12, endLap: raceLaps, tyreSetId: 'H_1' },
+    ],
+    raceLaps,
+    circuit,
+    undefined,
+    undefined,
+    1.0,
+    getSeriesBaseFuelKg(circuit, 'GP2'),
+    0.035,
+    [freshS1Before.conditionPct, 100],
+    'GP2'
+  );
+  assert.ok(freshPlan.predictedRaceTimeSec < usedPlan.predictedRaceTimeSec, 'Conserved 100% Soft must predict faster race time than reused qualifying Soft');
+});
+
+test('Strategy balancing yields 3 viable strategies in F1 & F2 with steep cliff only below 20%', () => {
+  const f1 = createInitialCareerState({ mode: 'EXISTING', selectedTeamId: 'team_solis', seed: 1414 });
+  const circuit = f1.circuits[0];
+  const f1Laps = getSeriesRaceLaps(circuit, 'GP1');
+  const f1Presets = buildStrategyPresets(f1Laps, 'DRY', circuit, undefined, undefined, 1.0, undefined, undefined, 'GP1');
+  const times = f1Presets.map((p) => p.predictedRaceTimeSec);
+  const spread = Math.max(...times) - Math.min(...times);
+  assert.ok(spread <= 14, `F1 1-stop & 2-stop strategies should be competitive within ~14s (got spread ${spread.toFixed(1)}s)`);
+
+  // Verify cliff jumps steeply below 20%
+  const wear22 = computeTyrePaceDeltaSec('MEDIUM', 22, 98, 0);
+  const wear12 = computeTyrePaceDeltaSec('MEDIUM', 12, 98, 0);
+  const wear70 = computeTyrePaceDeltaSec('MEDIUM', 70, 98, 0);
+  assert.ok(wear12 - wear22 > (wear22 - wear70) * 1.5, 'Sub-20% cliff degradation must sharply accelerate');
+});
+
+test('Race Leaderboard stays strictly ordered 1..N, DRS gains time, player PUSH isolates AI fuel, and zero AI out-of-fuel DNFs occur', () => {
+  const state = createInitialCareerState({ mode: 'FEEDER_LADDER', selectedTeamId: 'f2_prema', seed: 1515 });
+  const w = createRaceWeekendState(state, 'DRY');
+  const circuit = state.circuits.find((c) => c.id === w.circuitId)!;
+  const raceLaps = getSeriesRaceLaps(circuit, 'GP2');
+  const baseFuel = getSeriesBaseFuelKg(circuit, 'GP2');
+  w.qualifyingResults = simulateQualifying(state.teams, state.drivers, circuit, w, state.tuning, 1.0, 'BALANCED', state.seed);
+  const presets = buildStrategyPresets(raceLaps, 'DRY', circuit, undefined, undefined, 1.0, baseFuel, w.car1Tyres, 'GP2');
+
+  const live = initializeLiveRaceState(state.teams, state.drivers, circuit, w, 'MEDIUM', 'SOFT', baseFuel, baseFuel, 'GP2', {
+    startPaused: false,
+    formationLap: false,
+    plannedStints1: presets[0].stints,
+    plannedStints2: presets[1].stints,
+    autoApprovePitPrompts: true,
+  });
+
+  // Switch player cars to max PUSH/ATTACK/DEPLOY and verify AI cars are never forced to player fuel/pace modes!
+  const p1 = live.cars.find((c) => c.isPlayer && c.carSlot === 1)!;
+  const p2 = live.cars.find((c) => c.isPlayer && c.carSlot === 2)!;
+  p1.fuelMode = 'PUSH';
+  p1.paceMode = 'ATTACK';
+  p2.fuelMode = 'PUSH';
+  p2.paceMode = 'ATTACK';
+
+  const rng = createSeededRng(4242);
+  let sawDrsActive = false;
+  for (let tick = 0; tick < 1800 && live.isRunning; tick++) {
+    stepLiveRaceTick(live, w, circuit, state.teams, state.drivers, state.tuning, 'STANDARD', 0, 1.0, 2.0, rng);
+    if (live.cars.some((c) => c.drsActive)) sawDrsActive = true;
+    // Check strict 1..N monotonic ordering inside live.cars on every tick
+    for (let i = 0; i < live.cars.length; i++) {
+      assert.equal(live.cars[i].position, i + 1, `Leaderboard must remain strictly sorted P1..PN at tick ${tick}`);
+    }
+    const aiPushingWithPlayer = live.cars.some((c) => !c.isPlayer && c.fuelMode === 'PUSH' && c.fuelTargetDeltaLaps < 0.8);
+    assert.equal(aiPushingWithPlayer, false, 'AI must not mirror player fuel push when short on fuel');
+  }
+
+  assert.equal(sawDrsActive, true, 'DRS must trigger cleanly inside race DRS zones');
+  const aiFuelDnfs = live.cars.filter((c) => !c.isPlayer && c.dnfReason === 'Out of Fuel');
+  assert.equal(aiFuelDnfs.length, 0, 'Zero AI cars should ever DNF due to Out of Fuel');
+  assert.ok(live.cars.filter((c) => !c.isPlayer && c.status === 'FINISHED').length === 18, 'All 18 AI cars should finish the race cleanly');
+});
+

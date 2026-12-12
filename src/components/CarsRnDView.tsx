@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { AlertCircle, CheckCircle2, Cpu, Layers, Lock, Package, Rocket, Wrench } from 'lucide-react';
+import { AlertCircle, AlertTriangle, CheckCircle2, Cpu, Layers, Lock, Package, Rocket, Wrench, Zap } from 'lucide-react';
 import {
   AeroPartType,
   CareerState,
@@ -8,6 +8,7 @@ import {
 } from '../types/game';
 import {
   getFocusProfileKey,
+  getPartWearWarnings,
   getProgressionUnlocks,
   previewPowertrainChangePenalty,
 } from '../engine/economy';
@@ -34,6 +35,8 @@ interface CarsRnDViewProps {
     unitsToProduce: number;
   }) => string | null;
   onFitPart: (partId: string, carSlot: 1 | 2) => void;
+  onOrderAdvanceSpares?: (partType: AeroPartType, units?: number) => string | null;
+  onOrderEmergencySpare?: (partType: AeroPartType, carSlot?: 1 | 2) => string | null;
   onFitPowertrainUnit: (carSlot: 1 | 2, type: PowertrainComponentType, unitId: string) => void;
   onUnlockF1Transition?: () => string | null;
   onSetF1TransitionChoice?: (powertrainId: string, concept: ConceptPhilosophy) => void;
@@ -58,6 +61,8 @@ export const CarsRnDView: React.FC<CarsRnDViewProps> = ({
   career,
   onStartProject,
   onFitPart,
+  onOrderAdvanceSpares,
+  onOrderEmergencySpare,
   onFitPowertrainUnit,
   onUnlockF1Transition,
   onSetF1TransitionChoice,
@@ -65,6 +70,7 @@ export const CarsRnDView: React.FC<CarsRnDViewProps> = ({
   const team = career.teams.find((t) => t.id === career.playerTeamId)!;
   const ptSupplier = career.powertrains.find((p) => p.id === team.powertrainId);
   const unlocks = getProgressionUnlocks(career);
+  const wearWarnings = getPartWearWarnings(team);
   const f1Suppliers = career.powertrains.filter((p) => p.id !== 'pt_mecachrome');
 
   const [tab, setTab] = useState<'RND' | 'GARAGE' | 'POWERTRAIN'>(
@@ -199,7 +205,117 @@ export const CarsRnDView: React.FC<CarsRnDViewProps> = ({
     }
   };
 
+  const [spareFeedback, setSpareFeedback] = useState<{ ok: boolean; msg: string } | null>(null);
   const warehouseParts = team.partsInventory.filter((p) => p.fittedToCar === null);
+  const advanceBatchCostUsd = (unlocks.isF2 ? 210_000 : 480_000) * 2;
+  const emergencyCostUsd = unlocks.isF2 ? 460_000 : 1_050_000;
+
+  const triggerAdvanceOrder = (pt: AeroPartType) => {
+    if (!onOrderAdvanceSpares) return;
+    const err = onOrderAdvanceSpares(pt, 2);
+    setSpareFeedback(
+      err
+        ? { ok: false, msg: err }
+        : {
+            ok: true,
+            msg: `Advance Order Placed: 2x ${pt.replace('_', ' ')} spares arriving in ${unlocks.isF2 ? '8' : '10'} days (Continue stops on arrival).`,
+          }
+    );
+  };
+
+  const triggerEmergencyOrder = (pt: AeroPartType, fitSlot?: 1 | 2) => {
+    if (!onOrderEmergencySpare) return;
+    const err = onOrderEmergencySpare(pt, fitSlot);
+    setSpareFeedback(
+      err
+        ? { ok: false, msg: err }
+        : {
+            ok: true,
+            msg: fitSlot
+              ? `Emergency Rush Complete: Fresh ${pt.replace('_', ' ')} flown in and fitted immediately to Car ${fitSlot}!`
+              : `Emergency Rush Complete: Fresh ${pt.replace('_', ' ')} delivered directly into Warehouse.`,
+          }
+    );
+  };
+
+  const renderSpareLogisticsPanel = () => (
+    <section className="border border-[#232B3A] bg-[#141923] p-5 space-y-4">
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-b border-[#232B3A] pb-3">
+        <div className="flex items-center gap-2">
+          <Package className="h-4 w-4 text-[#FFB800]" aria-hidden="true" />
+          <h2 className="font-display text-xl font-semibold">Spare Logistics: Advance vs Trackside Rush</h2>
+        </div>
+        <span className="text-xs text-[#8E9BAE]">
+          Advance (2x): ${(advanceBatchCostUsd / 1_000_000).toFixed(2)}M · {unlocks.isF2 ? '8d' : '10d'} · Rush (1x Instant): ${(emergencyCostUsd / 1_000_000).toFixed(2)}M
+        </span>
+      </div>
+
+      {spareFeedback && (
+        <div
+          className={`border p-3 text-xs ${
+            spareFeedback.ok ? 'border-[#00D26A] bg-[#00D26A]/10 text-[#00D26A]' : 'border-[#FF2E4C] bg-[#FF2E4C]/10 text-[#FF2E4C]'
+          }`}
+        >
+          {spareFeedback.msg}
+        </div>
+      )}
+
+      {wearWarnings.length > 0 && (
+        <div className="border border-[#FFB800]/60 bg-[#FFB800]/10 p-3 text-xs text-[#FFB800] flex items-start gap-2">
+          <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5" aria-hidden="true" />
+          <span>
+            {wearWarnings.length} fitted component warning(s): parts below 25% carry severe mid-race structural failure risk. Order Advance Spares early to avoid 2.2x Trackside Emergency prices!
+          </span>
+        </div>
+      )}
+
+      <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3 text-xs">
+        {PART_TYPES.map((pt) => {
+          const stockCount = warehouseParts.filter((s) => s.partType === pt.id && s.conditionPct >= 50).length;
+          const fittedList = team.partsInventory.filter((s) => s.partType === pt.id && s.fittedToCar !== null);
+          const minCond = fittedList.length > 0 ? Math.min(...fittedList.map((f) => f.conditionPct)) : 100;
+          const queuedSpares = team.activeProjects.filter((pr) => pr.partType === pt.id && pr.mode === 'MANUFACTURE').length;
+
+          return (
+            <div key={pt.id} className="border border-[#232B3A] bg-[#0B0E14] p-3 space-y-2.5">
+              <div className="flex items-center justify-between">
+                <span className="font-semibold text-[#F4F6F9]">{pt.label}</span>
+                <span className={`font-mono-tabular font-bold ${stockCount === 0 ? 'text-[#FFB800]' : 'text-[#00D26A]'}`}>
+                  {stockCount} Spare{stockCount === 1 ? '' : 's'}
+                </span>
+              </div>
+              <div className="text-[11px] text-[#8E9BAE] flex justify-between">
+                <span>
+                  Lowest fitted:{' '}
+                  <strong className={minCond <= 32 ? 'text-[#FF2E4C]' : minCond <= 45 ? 'text-[#FFB800]' : 'text-[#CBD5E1]'}>
+                    {minCond}%
+                  </strong>
+                </span>
+                {queuedSpares > 0 && <span className="text-[#00E5FF]">In Transit ({queuedSpares})</span>}
+              </div>
+              <div className="grid grid-cols-2 gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => triggerAdvanceOrder(pt.id)}
+                  className="min-h-[32px] border border-[#00E5FF]/60 bg-[#141923] px-2 py-1 text-[11px] font-semibold text-[#00E5FF] hover:bg-[#00E5FF] hover:text-[#0B0E14]"
+                >
+                  Advance (2x)
+                </button>
+                <button
+                  type="button"
+                  onClick={() => triggerEmergencyOrder(pt.id)}
+                  className="min-h-[32px] border border-[#FFB800]/60 bg-[#141923] px-2 py-1 text-[11px] font-semibold text-[#FFB800] hover:bg-[#FFB800] hover:text-[#0B0E14] flex items-center justify-center gap-1"
+                >
+                  <Zap className="h-3 w-3" aria-hidden="true" />
+                  <span>Rush Now</span>
+                </button>
+              </div>
+            </div>
+          );
+        })}
+      </div>
+    </section>
+  );
 
   const renderTrackStatsCard = () => (
     <section className="border border-[#232B3A] bg-[#141923] p-5">
@@ -280,40 +396,80 @@ export const CarsRnDView: React.FC<CarsRnDViewProps> = ({
         </section>
 
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
-          <div className="lg:col-span-7 border border-[#232B3A] bg-[#141923] p-5 space-y-3">
-            <div className="flex items-center justify-between border-b border-[#232B3A] pb-3">
-              <div className="flex items-center gap-2">
-                <Wrench className="h-4 w-4 text-[#00E5FF]" aria-hidden="true" />
-                <h2 className="font-display text-xl font-semibold">Fitted F2 Car Parts (Car 1 &amp; Car 2)</h2>
+          <div className="lg:col-span-7 space-y-6">
+            <section className="border border-[#232B3A] bg-[#141923] p-5 space-y-3">
+              <div className="flex items-center justify-between border-b border-[#232B3A] pb-3">
+                <div className="flex items-center gap-2">
+                  <Wrench className="h-4 w-4 text-[#00E5FF]" aria-hidden="true" />
+                  <h2 className="font-display text-xl font-semibold">Fitted F2 Car Parts (Car 1 &amp; Car 2)</h2>
+                </div>
+                <span className="text-xs text-[#8E9BAE]">Spec Parity · Replace Worn Parts Below 45%</span>
               </div>
-              <span className="text-xs text-[#8E9BAE]">Spec Parity · Wear Tracked Per Race</span>
-            </div>
-            <div className="divide-y divide-[#232B3A]">
-              {team.partsInventory
-                .filter((p) => p.fittedToCar !== null)
-                .map((p) => (
-                  <div key={p.id} className="py-2.5 flex items-center justify-between text-xs">
-                    <div>
-                      <div className="font-semibold text-[#F4F6F9]">
-                        Car {p.fittedToCar} · {p.specName}
+              <div className="divide-y divide-[#232B3A]">
+                {team.partsInventory
+                  .filter((p) => p.fittedToCar !== null)
+                  .map((p) => {
+                    const spareForPart = warehouseParts.find((s) => s.partType === p.partType && s.conditionPct >= 50);
+                    return (
+                      <div key={p.id} className="py-2.5 flex items-center justify-between gap-2 text-xs">
+                        <div>
+                          <div className="font-semibold text-[#F4F6F9]">
+                            Car {p.fittedToCar} · {p.specName}
+                          </div>
+                          <div className="text-[#8E9BAE]">
+                            {p.partType.replace('_', ' ')} · Used {p.racesUsed}/{p.minLifespanRaces} races · Spec Rating {p.actualRating}
+                          </div>
+                        </div>
+                        <div className="flex items-center gap-2 shrink-0">
+                          {p.conditionPct <= 45 && spareForPart && (
+                            <button
+                              type="button"
+                              onClick={() => onFitPart(spareForPart.id, p.fittedToCar as 1 | 2)}
+                              className="min-h-[30px] border border-[#00D26A] bg-[#0B0E14] px-2.5 py-1 text-[11px] font-semibold text-[#00D26A] hover:bg-[#00D26A] hover:text-[#0B0E14]"
+                            >
+                              Fit Spare ({spareForPart.conditionPct}%)
+                            </button>
+                          )}
+                          {p.conditionPct <= 45 && !spareForPart && onOrderEmergencySpare && (
+                            <button
+                              type="button"
+                              onClick={() => triggerEmergencyOrder(p.partType, p.fittedToCar as 1 | 2)}
+                              className="min-h-[30px] border border-[#FFB800] bg-[#0B0E14] px-2.5 py-1 text-[11px] font-semibold text-[#FFB800] hover:bg-[#FFB800] hover:text-[#0B0E14]"
+                            >
+                              Rush Fit (${(emergencyCostUsd / 1_000_000).toFixed(2)}M)
+                            </button>
+                          )}
+                          <span
+                            className={`font-mono-tabular font-bold w-10 text-right ${
+                              p.conditionPct <= 32 ? 'text-[#FF2E4C]' : p.conditionPct <= 45 ? 'text-[#FFB800]' : 'text-[#00D26A]'
+                            }`}
+                          >
+                            {p.conditionPct}%
+                          </span>
+                        </div>
                       </div>
-                      <div className="text-[#8E9BAE]">
-                        {p.partType.replace('_', ' ')} · Used {p.racesUsed}/{p.minLifespanRaces} races · Spec Rating {p.actualRating}
-                      </div>
-                    </div>
-                    <span
-                      className={`font-mono-tabular font-bold ${
-                        p.conditionPct < 45 ? 'text-[#FF2E4C]' : 'text-[#00D26A]'
-                      }`}
-                    >
-                      {p.conditionPct}%
-                    </span>
-                  </div>
-                ))}
-            </div>
+                    );
+                  })}
+              </div>
+            </section>
+
+            {renderSpareLogisticsPanel()}
           </div>
 
-          <div className="lg:col-span-5">{renderTrackStatsCard()}</div>
+          <div className="lg:col-span-5 space-y-6">
+            {renderTrackStatsCard()}
+            {team.activeProjects.length > 0 && (
+              <section className="border border-[#232B3A] bg-[#141923] p-5 space-y-2.5 text-xs">
+                <h2 className="font-display text-lg font-semibold border-b border-[#232B3A] pb-2">Incoming Spare Shipments</h2>
+                {team.activeProjects.map((proj) => (
+                  <div key={proj.id} className="border border-[#232B3A] bg-[#0B0E14] p-2.5 flex justify-between">
+                    <span className="font-semibold text-[#F4F6F9]">{proj.unitsToProduce}x {proj.specName}</span>
+                    <span className="font-mono-tabular text-[#00E5FF]">{proj.daysRemaining}d left</span>
+                  </div>
+                ))}
+              </section>
+            )}
+          </div>
         </div>
       </div>
     );
@@ -785,88 +941,105 @@ export const CarsRnDView: React.FC<CarsRnDViewProps> = ({
       )}
 
       {tab === 'GARAGE' && (
-        <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-          <section className="border border-[#232B3A] bg-[#141923] p-5 space-y-3">
-            <div className="flex items-center gap-2 border-b border-[#232B3A] pb-3">
-              <Wrench className="h-4 w-4 text-[#00E5FF]" aria-hidden="true" />
-              <h2 className="font-display text-xl font-semibold">Fitted Car Specifications</h2>
-            </div>
-            <div className="divide-y divide-[#232B3A]">
-              {team.partsInventory
-                .filter((p) => p.fittedToCar !== null)
-                .map((p) => (
-                  <div key={p.id} className="py-3 flex items-center justify-between text-xs">
-                    <div>
-                      <div className="font-semibold text-[#F4F6F9]">
-                        Car {p.fittedToCar} · {p.specName}
-                      </div>
-                      <div className="text-[#8E9BAE]">
-                        {p.partType.replace('_', ' ')} · Lifespan {p.racesUsed}/{p.minLifespanRaces} races ·{' '}
-                        {p.correlationRevealed ? `Actual ${p.actualRating}` : `Projected ${p.projectedRating} (FP1 pending)`}
-                      </div>
-                    </div>
-                    <span
-                      className={`font-mono-tabular font-bold ${
-                        p.conditionPct < 45 ? 'text-[#FF2E4C]' : 'text-[#00D26A]'
-                      }`}
-                    >
-                      {p.conditionPct}%
-                    </span>
-                  </div>
-                ))}
-            </div>
-          </section>
-
-          <section className="border border-[#232B3A] bg-[#141923] p-5 space-y-3">
-            <div className="flex items-center justify-between border-b border-[#232B3A] pb-3">
-              <div className="flex items-center gap-2">
-                <Package className="h-4 w-4 text-[#FFB800]" aria-hidden="true" />
-                <h2 className="font-display text-xl font-semibold">
-                  {unlocks.isF2 ? 'Warehouse Spares' : 'Warehouse Spares (Cap Exempt)'}
-                </h2>
+        <div className="space-y-6">
+          {renderSpareLogisticsPanel()}
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+            <section className="border border-[#232B3A] bg-[#141923] p-5 space-y-3">
+              <div className="flex items-center gap-2 border-b border-[#232B3A] pb-3">
+                <Wrench className="h-4 w-4 text-[#00E5FF]" aria-hidden="true" />
+                <h2 className="font-display text-xl font-semibold">Fitted Car Specifications</h2>
               </div>
-              {!unlocks.isF2 && (
-                <span className="font-mono-tabular text-xs text-[#00D26A]">
-                  ${(team.costCap.excludedWarehouseSparesUsd / 1_000_000).toFixed(2)}M Excluded
-                </span>
-              )}
-            </div>
-            {warehouseParts.length === 0 ? (
-              <p className="text-xs text-[#8E9BAE]">
-                No spare components in warehouse inventory. Queue a Design or Manufacturing batch to build spares.
-              </p>
-            ) : (
               <div className="divide-y divide-[#232B3A]">
-                {warehouseParts.map((p) => (
-                  <div key={p.id} className="py-3 flex items-center justify-between gap-3 text-xs">
-                    <div>
-                      <div className="font-semibold text-[#F4F6F9]">{p.specName}</div>
-                      <div className="text-[#8E9BAE]">
-                        {p.conditionPct}% cond · {p.weightDeltaKg} kg
-                        {!unlocks.isF2 && ` · Fitting adds $${(p.manufactureCostUsd / 1_000_000).toFixed(2)}M to Cap`}
+                {team.partsInventory
+                  .filter((p) => p.fittedToCar !== null)
+                  .map((p) => {
+                    const spareForPart = warehouseParts.find((s) => s.partType === p.partType && s.conditionPct >= 50);
+                    return (
+                      <div key={p.id} className="py-3 flex items-center justify-between gap-2 text-xs">
+                        <div>
+                          <div className="font-semibold text-[#F4F6F9]">
+                            Car {p.fittedToCar} · {p.specName}
+                          </div>
+                          <div className="text-[#8E9BAE]">
+                            {p.partType.replace('_', ' ')} · Lifespan {p.racesUsed}/{p.minLifespanRaces} races ·{' '}
+                            {p.correlationRevealed ? `Actual ${p.actualRating}` : `Projected ${p.projectedRating} (FP1 pending)`}
+                          </div>
+                        </div>
+                        <div className="flex items-center gap-2 shrink-0">
+                          {p.conditionPct <= 45 && spareForPart && (
+                            <button
+                              type="button"
+                              onClick={() => onFitPart(spareForPart.id, p.fittedToCar as 1 | 2)}
+                              className="min-h-[30px] border border-[#00D26A] bg-[#0B0E14] px-2.5 py-1 text-[11px] font-semibold text-[#00D26A] hover:bg-[#00D26A] hover:text-[#0B0E14]"
+                            >
+                              Fit Spare
+                            </button>
+                          )}
+                          <span
+                            className={`font-mono-tabular font-bold w-10 text-right ${
+                              p.conditionPct <= 32 ? 'text-[#FF2E4C]' : p.conditionPct <= 45 ? 'text-[#FFB800]' : 'text-[#00D26A]'
+                            }`}
+                          >
+                            {p.conditionPct}%
+                          </span>
+                        </div>
+                      </div>
+                    );
+                  })}
+              </div>
+            </section>
+
+            <section className="border border-[#232B3A] bg-[#141923] p-5 space-y-3">
+              <div className="flex items-center justify-between border-b border-[#232B3A] pb-3">
+                <div className="flex items-center gap-2">
+                  <Package className="h-4 w-4 text-[#FFB800]" aria-hidden="true" />
+                  <h2 className="font-display text-xl font-semibold">
+                    {unlocks.isF2 ? 'Warehouse Spares' : 'Warehouse Spares (Cap Exempt)'}
+                  </h2>
+                </div>
+                {!unlocks.isF2 && (
+                  <span className="font-mono-tabular text-xs text-[#00D26A]">
+                    ${(team.costCap.excludedWarehouseSparesUsd / 1_000_000).toFixed(2)}M Excluded
+                  </span>
+                )}
+              </div>
+              {warehouseParts.length === 0 ? (
+                <p className="text-xs text-[#8E9BAE]">
+                  No spare components in warehouse inventory. Order Advance or Emergency Spares above or launch a Manufacturing order.
+                </p>
+              ) : (
+                <div className="divide-y divide-[#232B3A]">
+                  {warehouseParts.map((p) => (
+                    <div key={p.id} className="py-3 flex items-center justify-between gap-3 text-xs">
+                      <div>
+                        <div className="font-semibold text-[#F4F6F9]">{p.specName}</div>
+                        <div className="text-[#8E9BAE]">
+                          {p.conditionPct}% cond · {p.weightDeltaKg} kg
+                          {!unlocks.isF2 && ` · Fitting adds $${(p.manufactureCostUsd / 1_000_000).toFixed(2)}M to Cap`}
+                        </div>
+                      </div>
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() => onFitPart(p.id, 1)}
+                          className="min-h-[34px] border border-[#232B3A] bg-[#0B0E14] px-2.5 py-1 font-semibold hover:border-[#00E5FF]"
+                        >
+                          Fit Car 1
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => onFitPart(p.id, 2)}
+                          className="min-h-[34px] border border-[#232B3A] bg-[#0B0E14] px-2.5 py-1 font-semibold hover:border-[#00E5FF]"
+                        >
+                          Fit Car 2
+                        </button>
                       </div>
                     </div>
-                    <div className="flex items-center gap-1.5 shrink-0">
-                      <button
-                        type="button"
-                        onClick={() => onFitPart(p.id, 1)}
-                        className="min-h-[34px] border border-[#232B3A] bg-[#0B0E14] px-2.5 py-1 font-semibold hover:border-[#00E5FF]"
-                      >
-                        Fit Car 1
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => onFitPart(p.id, 2)}
-                        className="min-h-[34px] border border-[#232B3A] bg-[#0B0E14] px-2.5 py-1 font-semibold hover:border-[#00E5FF]"
-                      >
-                        Fit Car 2
-                      </button>
-                    </div>
-                  </div>
-                ))}
-              </div>
-            )}
-          </section>
+                  ))}
+                </div>
+              )}
+            </section>
+          </div>
         </div>
       )}
 

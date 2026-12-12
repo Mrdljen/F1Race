@@ -27,6 +27,7 @@ import {
   InboxMessage,
   MentalityBreakdown,
   MentalityState,
+  PartWearWarning,
   PowertrainComponentType,
   ProgressionStage,
   RaceWeekendState,
@@ -1026,6 +1027,152 @@ export function fitPartToCar(team: Team, partId: string, carSlot: 1 | 2, tuning:
   recalculateTeamCarStats(team);
 }
 
+/** Inspect fitted car parts on Car 1 & Car 2 and flag low condition or zero spares alerts */
+export function getPartWearWarnings(team: Team): PartWearWarning[] {
+  const warnings: PartWearWarning[] = [];
+  const fitted = team.partsInventory.filter((p) => p.fittedToCar !== null);
+
+  fitted.forEach((p) => {
+    const wearPerRace = 100 / Math.max(3, p.minLifespanRaces);
+    const racesLeft = Math.max(0, Math.floor((p.conditionPct - 15) / Math.max(8, wearPerRace)));
+    const sparesInStock = team.partsInventory.filter(
+      (s) => s.fittedToCar === null && s.partType === p.partType && s.conditionPct >= 50
+    ).length;
+
+    if (p.conditionPct <= 45 || (p.conditionPct <= 60 && sparesInStock === 0)) {
+      const severity: 'CRITICAL' | 'WARNING' =
+        p.conditionPct <= 32 || (sparesInStock === 0 && racesLeft <= 1) ? 'CRITICAL' : 'WARNING';
+      warnings.push({
+        partId: p.id,
+        carSlot: p.fittedToCar as 1 | 2,
+        partType: p.partType,
+        specName: p.specName,
+        conditionPct: p.conditionPct,
+        racesLeft,
+        sparesInStock,
+        severity,
+      });
+    }
+  });
+
+  return warnings.sort((a, b) => {
+    if (a.severity !== b.severity) return a.severity === 'CRITICAL' ? -1 : 1;
+    return a.conditionPct - b.conditionPct;
+  });
+}
+
+/** Order standard-cost Advance Spare Batch (7-10 days lead time, pauses Continue when ready) */
+export function orderAdvanceSpareBatch(
+  state: CareerState,
+  partType: AeroPartType,
+  units = 2
+): { ok: boolean; error?: string; project?: DesignProject } {
+  const team = state.teams.find((t) => t.id === state.playerTeamId)!;
+  const isF2 = state.activeSeries === 'GP2';
+  const unitCost = isF2 ? 210_000 : 480_000;
+  const totalCost = unitCost * Math.max(1, units);
+
+  if (team.cashUsd < totalCost) {
+    return {
+      ok: false,
+      error: `Insufficient cash ($${(totalCost / 1_000_000).toFixed(2)}M needed for ${units} advance ${partType.replace('_', ' ')} spares).`,
+    };
+  }
+
+  const latestSpec = [...team.partsInventory]
+    .filter((p) => p.partType === partType)
+    .sort((a, b) => b.iteration - a.iteration)[0];
+  const daysTotal = isF2 ? 8 : 10;
+
+  team.cashUsd -= totalCost;
+  if (!isF2) {
+    team.costCap.excludedWarehouseSparesUsd += totalCost;
+  }
+
+  const project: DesignProject = {
+    id: `proj_spare_${partType}_${Date.now()}_${Math.floor(Math.random() * 999)}`,
+    partType,
+    specName: latestSpec?.specName ?? `${partType.replace('_', ' ')} Spare`,
+    mode: 'MANUFACTURE',
+    pace: 'NORMAL',
+    engineersAssigned: 2,
+    windTunnelHours: 0,
+    cfdUnits: 0,
+    weightReductionKg: latestSpec ? Math.max(0, -latestSpec.weightDeltaKg) : 0,
+    focusProfile: { lowSpeed: 50, mediumSpeed: 50, highSpeed: 50, topSpeed: 50, cooling: 50, tyrePreservation: 50 },
+    diminishingReturnPenalty: 0,
+    daysTotal,
+    daysRemaining: daysTotal,
+    costUsd: totalCost,
+    costCapImpactUsd: 0,
+    projectedGain: 0,
+    unitsToProduce: Math.max(1, units),
+    targetSeries: isF2 ? 'GP2' : 'GP1',
+  };
+
+  team.activeProjects.push(project);
+  return { ok: true, project };
+}
+
+/** Order instant 0-day Emergency Trackside Rush Delivery (2.2x cost, optional immediate car fitment) */
+export function orderEmergencySparePart(
+  state: CareerState,
+  partType: AeroPartType,
+  carSlot?: 1 | 2
+): { ok: boolean; error?: string; part?: CarPartUnit } {
+  const team = state.teams.find((t) => t.id === state.playerTeamId)!;
+  const isF2 = state.activeSeries === 'GP2';
+  const unitCost = isF2 ? 460_000 : 1_050_000; // ~2.2x advance spare rate
+
+  if (team.cashUsd < unitCost) {
+    return {
+      ok: false,
+      error: `Insufficient cash ($${(unitCost / 1_000_000).toFixed(2)}M needed for Emergency Trackside ${partType.replace('_', ' ')}).`,
+    };
+  }
+
+  const latestSpec = [...team.partsInventory]
+    .filter((p) => p.partType === partType)
+    .sort((a, b) => b.iteration - a.iteration)[0];
+  const templateRating = latestSpec?.actualRating ?? team.carStats.lowSpeedCornering;
+
+  team.cashUsd -= unitCost;
+  const newPart: CarPartUnit = {
+    id: `part_emg_${partType}_${Date.now()}_${Math.floor(Math.random() * 999)}`,
+    partType,
+    specName: `${latestSpec?.specName ?? partType.replace('_', ' ')} (Rush)`,
+    iteration: latestSpec?.iteration ?? 1,
+    conditionPct: 100,
+    weightDeltaKg: latestSpec?.weightDeltaKg ?? 0,
+    minLifespanRaces: latestSpec?.minLifespanRaces ?? 6,
+    racesUsed: 0,
+    fittedToCar: null,
+    projectedRating: latestSpec?.projectedRating ?? templateRating,
+    actualRating: templateRating,
+    correlationRevealed: true,
+    statsContribution: latestSpec?.statsContribution ?? {},
+    manufactureCostUsd: unitCost,
+  };
+
+  team.partsInventory.push(newPart);
+  if (!isF2) {
+    team.costCap.excludedWarehouseSparesUsd += unitCost;
+  }
+
+  if (carSlot) {
+    if (isF2) {
+      const existing = team.partsInventory.find((p) => p.partType === partType && p.fittedToCar === carSlot);
+      if (existing) existing.fittedToCar = null;
+      newPart.fittedToCar = carSlot;
+      recalculateTeamCarStats(team);
+    } else {
+      fitPartToCar(team, newPart.id, carSlot, state.tuning);
+    }
+  }
+
+  return { ok: true, part: newPart };
+}
+
 /** Recompute 10 Track Stats from fitted 6 parts + Open Part Expertise */
 export function recalculateTeamCarStats(team: Team): void {
   const fitted = team.partsInventory.filter((p) => p.fittedToCar !== null);
@@ -1203,7 +1350,7 @@ export function createRaceWeekendState(state: CareerState, forcedWeather?: 'DRY'
 export function isInboxMessageActionable(state: CareerState, msg: InboxMessage): boolean {
   if (msg.resolved) return false;
   const unlocks = getProgressionUnlocks(state);
-  if (msg.targetScreen === 'CARS' && !unlocks.canAccessF1RnD) return false;
+  if (msg.targetScreen === 'CARS' && !unlocks.canAccessF1RnD && msg.category !== 'ENGINEERING') return false;
   if (msg.targetScreen === 'FACILITIES' && !unlocks.canAccessFacilitiesOps) return false;
   if (msg.targetScreen === 'RULES_RECORDS' && !unlocks.canAccessRuleVotes) return false;
   return true;
@@ -1453,17 +1600,36 @@ export function finalizeRaceWeekend(state: CareerState): void {
   });
   playerTeam.cashUsd += sponsorTotal;
 
-  // Wear fitted parts & facilities
+  // Wear fitted parts (minimum floor 5% so heavy wear becomes dangerous below 25%) & facilities
   playerTeam.partsInventory.forEach((p) => {
     if (p.fittedToCar !== null) {
       p.racesUsed += 1;
-      p.conditionPct = Math.max(15, Math.round(p.conditionPct - 100 / Math.max(3, p.minLifespanRaces)));
+      p.conditionPct = Math.max(5, Math.round(p.conditionPct - 100 / Math.max(3, p.minLifespanRaces)));
       p.correlationRevealed = true;
     }
   });
   playerTeam.facilities.forEach((f) => {
     f.conditionPct = Math.max(35, f.conditionPct - 3);
   });
+
+  // Emit urgent Chief Mechanic part wear & empty spare alerts
+  const wearWarnings = getPartWearWarnings(playerTeam);
+  const criticalWear = wearWarnings.filter((w) => w.severity === 'CRITICAL' || w.sparesInStock === 0);
+  if (criticalWear.length > 0) {
+    const top = criticalWear[0];
+    state.inbox.unshift({
+      id: `msg_wear_${weekend.roundIndex}_${top.partId}`,
+      day: state.dayOfYear,
+      sender: 'Chief Mechanic',
+      role: 'Garage Crew Lead',
+      subject: `Wear Alert: Car ${top.carSlot} ${top.specName} at ${top.conditionPct}% (${top.racesLeft} races left)`,
+      body: `${criticalWear.length} fitted component(s) are running low (${top.partType.replace('_', ' ')} at ${top.conditionPct}%, ${top.sparesInStock} warehouse spares). Order Advance Spares now in Cars & Garage to avoid paying 2.2x Emergency Trackside fees or risking a <25% structural DNF.`,
+      category: 'ENGINEERING',
+      urgency: top.conditionPct <= 32 ? 'CRITICAL' : 'NORMAL',
+      resolved: false,
+      targetScreen: 'CARS',
+    });
+  }
 
   // Feeder series simulation points increment
   state.drivers.forEach((d) => {

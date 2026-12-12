@@ -360,7 +360,8 @@ export interface SetupFeedback {
   notes: {
     parameter: keyof SetupValues;
     label: string;
-    verdict: 'OPTIMAL' | 'CLOSE' | 'ADJUST_LOW' | 'ADJUST_HIGH';
+    verdict: 'OPTIMAL' | 'GREAT' | 'GOOD' | 'POOR' | 'BAD' | 'CLOSE' | 'ADJUST_LOW' | 'ADJUST_HIGH';
+    hintDirection?: 'IN_WINDOW' | 'HIGHER' | 'LOWER';
     message: string;
     targetRange: [number, number];
   }[];
@@ -371,6 +372,29 @@ export interface SetupFeedback {
     straightSpeedPct: number;
   };
   costUsd: number;
+}
+
+export interface PitStopDetail {
+  lap: number;
+  fromCompound: TyreCompound;
+  toCompound: TyreCompound;
+  pitLossSec: number;
+  stationarySec: number;
+  reason: 'PLANNED' | 'MANUAL' | 'WEAR' | 'WEATHER' | 'AI';
+}
+
+export interface OvertakeEventDetail {
+  lap: number;
+  opponentCode: string;
+  newPosition: number;
+}
+
+export interface PendingPitPrompt {
+  lap: number;
+  reason: string;
+  recommendedCompound: TyreCompound;
+  estimatedLossSec: number;
+  tyreWearPct: number;
 }
 
 export interface LiveCarState {
@@ -421,17 +445,33 @@ export interface LiveCarState {
   pitWallAiEnabled: boolean;
   pitStops: number;
   pitPlannedLap: number | null;
+  pitBoxApprovedLap?: number | null;
+  pitPromptCooldownUntilLap?: number;
+  pendingPitPrompt?: PendingPitPrompt | null;
   pitRequestedCompound: TyreCompound;
   plannedStints?: PlannedStint[];
   currentStintIndex?: number;
+  tyreSetId?: string;
+  pitRequestedSetId?: string;
   inPitLane: boolean;
   pitTimerSec: number;
+  pitCurrentTotalSec?: number;
+  pitReasonPending?: PitStopDetail['reason'];
+  duelCooldownSec?: number;
+  lastLapMarkSimSec?: number;
   penaltySeconds: number;
   status: 'RACING' | 'PITTING' | 'FINISHED' | 'DNF';
   finishTimeSec?: number;
+  raceTotalTimeSec?: number;
   dnfReason?: string;
   stintHistory: { compound: TyreCompound; startLap: number; endLap: number }[];
   lapTimesHistory: number[];
+  pitStopDetails?: PitStopDetail[];
+  overtakesMade?: OvertakeEventDetail[];
+  blockedEventsCount?: number;
+  blockedByMap?: Record<string, number>;
+  timeLostDirtyAirSec?: number;
+  timeLostPitTotalSec?: number;
 }
 
 export interface RadioMessage {
@@ -469,6 +509,7 @@ export interface QualifyingResultRow {
   q1Time: number | null;
   q2Time: number | null;
   q3Time: number | null;
+  bestQualiTime?: number | null;
   gridPosition: number;
   gridPenaltyPlaces: number;
   eliminatedIn: 'Q1' | 'Q2' | null;
@@ -478,19 +519,67 @@ export interface PlannedStint {
   compound: TyreCompound;
   startLap: number;
   endLap: number;
+  tyreSetId?: string;
+}
+
+export interface QualifyingLapRecord {
+  id: string;
+  stage: 'Q1' | 'Q2' | 'Q3';
+  driverId: string;
+  driverCode: string;
+  carSlot: 1 | 2;
+  lapTimeSec: number;
+  compound: TyreCompound;
+  tyreSetId: string;
+  startWearPct: number;
+  endWearPct: number;
+  risk: 'SAFE' | 'BALANCED' | 'MAXIMUM';
+  cleanAir: boolean;
+  trafficLossSec: number;
 }
 
 export type QualifyingStage = 'NOT_STARTED' | 'Q1' | 'Q2' | 'Q3' | 'FINISHED';
+export type QualifyingCarPhase = 'GARAGE' | 'OUT_LAP' | 'FLYING_LAP' | 'IN_LAP' | 'ELIMINATED';
+
+export interface QualifyingCarState {
+  driverId: string;
+  driverCode: string;
+  driverName: string;
+  teamId: string;
+  teamCode: string;
+  teamColor: string;
+  isPlayer: boolean;
+  carSlot: 1 | 2 | null;
+  phase: QualifyingCarPhase;
+  splineProgress: number; // 0..1 around circuit
+  tyreCompound: TyreCompound;
+  tyreSetId?: string;
+  risk: 'SAFE' | 'BALANCED' | 'MAXIMUM';
+  warmupTempPct: number; // 0..100 optimal window 80..96
+  dirtyAirTrafficSec: number; // accumulated wake interference on flying lap
+  lastSectorCheckSec: number;
+  aiTargetWaveAtSec?: number[];
+  stageRunsCount: number;
+}
 
 export interface QualifyingSessionState {
   stage: QualifyingStage;
+  clockRemainingSec: number;
+  stageTotalSec: number;
+  isRunning: boolean;
+  speedMultiplier: 1 | 2 | 4 | 8 | 16;
+  trackEvolutionSec: number;
   riskCar1: 'SAFE' | 'BALANCED' | 'MAXIMUM';
   riskCar2: 'SAFE' | 'BALANCED' | 'MAXIMUM';
   compoundCar1: TyreCompound;
   compoundCar2: TyreCompound;
+  tyreSetIdCar1?: string;
+  tyreSetIdCar2?: string;
   car1RunsInStage: number;
   car2RunsInStage: number;
   aiSimulatedStages: ('Q1' | 'Q2' | 'Q3')[];
+  cars: QualifyingCarState[];
+  lapHistory: QualifyingLapRecord[];
   log: string[];
 }
 
@@ -531,6 +620,7 @@ export interface RaceWeekendState {
     totalLaps: number;
     flagState: TrackFlagState;
     flagTimerSec: number;
+    autoApprovePitPrompts?: boolean;
     cars: LiveCarState[];
     events: RaceEventLogEntry[];
     radioMessages: RadioMessage[];
@@ -613,6 +703,17 @@ export interface F1TransitionPrep {
   researchProjectsCompleted: number;
   expertiseBoost: Record<AeroPartType, number>;
   f1BudgetCommittedUsd: number;
+}
+
+export interface PartWearWarning {
+  partId: string;
+  carSlot: 1 | 2;
+  partType: AeroPartType;
+  specName: string;
+  conditionPct: number;
+  racesLeft: number;
+  sparesInStock: number;
+  severity: 'CRITICAL' | 'WARNING';
 }
 
 export interface CareerState {

@@ -19,6 +19,8 @@ import {
   finalizeRaceWeekend,
   fitPartToCar,
   loadCareerFromStorage,
+  orderAdvanceSpareBatch,
+  orderEmergencySparePart,
   previewPowertrainChangePenalty,
   promoteAffiliateToSeat,
   saveCareerToStorage,
@@ -34,8 +36,10 @@ import {
   initializeLiveRaceState,
   initializeQualifyingSession,
   runQualifyingStageAttempt,
+  sendQualifyingCarOut,
   simulateFullRaceHeadless,
   simulateQualifying,
+  stepQualifyingTick,
 } from './engine/physics';
 import {
   AeroPartType,
@@ -233,6 +237,22 @@ export default function App() {
       fitPartToCar(team, partId, carSlot, next.tuning);
       return next;
     });
+  };
+
+  const handleOrderAdvanceSpares = (partType: AeroPartType, units = 2): string | null => {
+    const next = cloneState(career);
+    const res = orderAdvanceSpareBatch(next, partType, units);
+    if (!res.ok) return res.error ?? 'Could not queue advance spares.';
+    commitCareer(next);
+    return null;
+  };
+
+  const handleOrderEmergencySpare = (partType: AeroPartType, carSlot?: 1 | 2): string | null => {
+    const next = cloneState(career);
+    const res = orderEmergencySparePart(next, partType, carSlot);
+    if (!res.ok) return res.error ?? 'Could not complete emergency trackside order.';
+    commitCareer(next);
+    return null;
   };
 
   const handleFitPowertrainUnit = (carSlot: 1 | 2, type: PowertrainComponentType, unitId: string) => {
@@ -494,6 +514,53 @@ export default function App() {
     });
   };
 
+  const handleSendQualifyingCarOut = (carSlot: 1 | 2 | 'BOTH', tyreSetId?: string): string | null => {
+    let errMsg: string | null = null;
+    commitCareer((prev) => {
+      const next = cloneState(prev);
+      if (!next.activeWeekend) {
+        errMsg = 'No active weekend.';
+        return prev;
+      }
+      if (carSlot === 'BOTH') {
+        const r1 = sendQualifyingCarOut(next.activeWeekend, 1);
+        const r2 = sendQualifyingCarOut(next.activeWeekend, 2);
+        if (!r1.ok && !r2.ok) {
+          errMsg = r1.error ?? r2.error ?? 'Cannot dispatch cars.';
+          return prev;
+        }
+        return next;
+      }
+      const res = sendQualifyingCarOut(next.activeWeekend, carSlot, tyreSetId);
+      if (!res.ok) {
+        errMsg = res.error ?? 'Cannot dispatch car.';
+        return prev;
+      }
+      return next;
+    });
+    return errMsg;
+  };
+
+  const handleTickQualifying = (dtSec: number) => {
+    setCareer((prev) => {
+      if (!prev || !prev.activeWeekend) return prev;
+      const next = cloneState(prev);
+      const w = next.activeWeekend!;
+      const circuit = next.circuits.find((c) => c.id === w.circuitId)!;
+      stepQualifyingTick(
+        next.teams,
+        next.drivers,
+        circuit,
+        w,
+        next.tuning,
+        next.difficulty.mentalityMultiplier,
+        next.seed,
+        dtSec
+      );
+      return next;
+    });
+  };
+
   const handleRunQualifying = (riskDial: 'SAFE' | 'BALANCED' | 'MAXIMUM') => {
     commitCareer((prev) => {
       const next = cloneState(prev);
@@ -590,6 +657,7 @@ export default function App() {
           career={career}
           onResolveInboxChoice={handleResolveInboxChoice}
           onNavigate={setActiveScreen}
+          onOrderAdvanceSpares={handleOrderAdvanceSpares}
           onDismissOnboarding={() =>
             commitCareer((prev) => ({ ...prev, onboardingStep: -1 }))
           }
@@ -601,6 +669,8 @@ export default function App() {
           career={career}
           onStartProject={handleStartProject}
           onFitPart={handleFitPart}
+          onOrderAdvanceSpares={handleOrderAdvanceSpares}
+          onOrderEmergencySpare={handleOrderEmergencySpare}
           onFitPowertrainUnit={handleFitPowertrainUnit}
           onUnlockF1Transition={handleUnlockF1Transition}
           onSetF1TransitionChoice={handleSetF1TransitionChoice}
@@ -663,9 +733,13 @@ export default function App() {
           onAutoSetup={handleAutoSetup}
           onUpdateSetup={handleUpdateSetup}
           onEnterQualifying={handleEnterQualifying}
+          onSendQualifyingCarOut={handleSendQualifyingCarOut}
+          onTickQualifying={handleTickQualifying}
           onRunQualifyingAttempt={handleRunQualifyingAttempt}
           onAdvanceQualifyingStage={handleAdvanceQualifyingStage}
           onRunQualifying={handleRunQualifying}
+          onFitPart={handleFitPart}
+          onOrderEmergencySpare={handleOrderEmergencySpare}
           onDelegateWeekend={handleDelegateWeekend}
           onFinalizeWeekend={handleFinalizeWeekend}
         />

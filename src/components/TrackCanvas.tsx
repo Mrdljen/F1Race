@@ -11,6 +11,7 @@ interface TrackCanvasProps {
   renderMode: '3D_BROADCAST' | '2D_TACTICAL';
   cameraTargetCarId: string | null; // null = full track / TV director overview
   reducedMotion: boolean;
+  sessionType?: 'RACE' | 'QUALIFYING';
 }
 
 export const TrackCanvas: React.FC<TrackCanvasProps> = ({
@@ -22,6 +23,7 @@ export const TrackCanvas: React.FC<TrackCanvasProps> = ({
   renderMode,
   cameraTargetCarId,
   reducedMotion,
+  sessionType = 'RACE',
 }) => {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const stateRef = useRef({
@@ -33,7 +35,10 @@ export const TrackCanvas: React.FC<TrackCanvasProps> = ({
     renderMode,
     cameraTargetCarId,
     reducedMotion,
+    sessionType,
   });
+
+  const drawRef = useRef<() => void>(() => {});
 
   useEffect(() => {
     stateRef.current = {
@@ -45,8 +50,10 @@ export const TrackCanvas: React.FC<TrackCanvasProps> = ({
       renderMode,
       cameraTargetCarId,
       reducedMotion,
+      sessionType,
     };
-  }, [circuit, cars, flagState, waterDepthMm, gripLevel, renderMode, cameraTargetCarId, reducedMotion]);
+    drawRef.current();
+  }, [circuit, cars, flagState, waterDepthMm, gripLevel, renderMode, cameraTargetCarId, reducedMotion, sessionType]);
 
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -69,20 +76,15 @@ export const TrackCanvas: React.FC<TrackCanvasProps> = ({
         canvas.width = Math.floor(w * dpr);
         canvas.height = Math.floor(h * dpr);
       }
+      scheduleDraw();
     };
 
-    const ro = new ResizeObserver(resize);
-    if (canvas.parentElement) ro.observe(canvas.parentElement);
-    resize();
-
     const draw = () => {
+      rafId = 0;
       const st = stateRef.current;
       const w = canvas.width;
       const h = canvas.height;
-      if (w === 0 || h === 0) {
-        rafId = requestAnimationFrame(draw);
-        return;
-      }
+      if (w === 0 || h === 0) return;
 
       ctx.clearRect(0, 0, w, h);
 
@@ -122,17 +124,20 @@ export const TrackCanvas: React.FC<TrackCanvasProps> = ({
         }
       }
 
-      const damp = st.reducedMotion ? 1 : 0.08;
+      const damp = st.reducedMotion ? 1 : 0.14;
       camX += (targetX - camX) * damp;
       camY += (targetY - camY) * damp;
       camZoom += (targetZoom - camZoom) * damp;
+      if (Math.abs(targetX - camX) < 0.05) camX = targetX;
+      if (Math.abs(targetY - camY) < 0.05) camY = targetY;
+      if (Math.abs(targetZoom - camZoom) < 0.002) camZoom = targetZoom;
 
       ctx.save();
       const baseScale = Math.min(w / 1040, h / 640);
       ctx.translate(w * 0.5, h * 0.5);
       ctx.scale(baseScale * camZoom, baseScale * camZoom * (st.renderMode === '3D_BROADCAST' ? 0.84 : 1.0));
       if (st.renderMode === '3D_BROADCAST') {
-        ctx.transform(1, 0, -0.1, 1, 0, 0); // crisp isometric broadcast tilt
+        ctx.transform(1, 0, -0.1, 1, 0, 0);
       }
       ctx.translate(-camX, -camY);
 
@@ -175,18 +180,18 @@ export const TrackCanvas: React.FC<TrackCanvasProps> = ({
       ctx.lineWidth = 18;
       ctx.stroke();
 
-      // 4. Rubbered / Drying Racing Line (visualizes track grip & water dispersion)
+      // 4. Rubbered / Drying Racing Line
       traceLoop();
       const dryAlpha = Math.max(0.15, Math.min(0.85, st.gripLevel - st.waterDepthMm * 0.15));
       ctx.strokeStyle = st.waterDepthMm > 0.6 ? `rgba(56, 189, 248, ${dryAlpha * 0.45})` : `rgba(11, 14, 20, ${dryAlpha})`;
       ctx.lineWidth = 6;
       ctx.stroke();
 
-      // 5. DRS Zones in Cyan
+      // 5. DRS Zones in Cyan (supports wrap-around start > end)
       st.circuit.drsZones.forEach(([start, end]) => {
         ctx.beginPath();
         const startIdx = Math.floor(start * samples);
-        const endIdx = Math.floor(end * samples);
+        const endIdx = end >= start ? Math.floor(end * samples) : Math.floor((end + 1) * samples);
         for (let i = startIdx; i <= endIdx; i++) {
           const p = pts[i % samples];
           if (i === startIdx) ctx.moveTo(p.x, p.y);
@@ -209,29 +214,31 @@ export const TrackCanvas: React.FC<TrackCanvasProps> = ({
       ctx.fillRect(-3, 6, 6, 6);
       ctx.restore();
 
-      // 7. Projected Pit Exit Ghost Markers for Player Cars
+      // 7. Projected Pit Exit Ghost Markers for Player Cars (Race mode only)
       const avgLapSec = st.circuit.baseLapTimeSec + 3.0;
       const pitOffsetProgress = st.circuit.pitLaneLossSec / avgLapSec;
-      st.cars
-        .filter((c) => c.isPlayer && c.status === 'RACING')
-        .forEach((pCar) => {
-          const ghostProg = ((pCar.splineProgress - pitOffsetProgress) % 1 + 1) % 1;
-          const gp = sampleCircuitSpline(st.circuit.splinePoints, ghostProg);
-          ctx.save();
-          ctx.translate(gp.x, gp.y);
-          ctx.beginPath();
-          ctx.arc(0, 0, 8, 0, Math.PI * 2);
-          ctx.strokeStyle = pCar.teamColor;
-          ctx.setLineDash([3, 3]);
-          ctx.lineWidth = 2;
-          ctx.stroke();
-          ctx.setLineDash([]);
-          ctx.fillStyle = '#F4F6F9';
-          ctx.font = '600 9px "JetBrains Mono", monospace';
-          ctx.textAlign = 'center';
-          ctx.fillText(`PIT ${pCar.driverCode}`, 0, -12);
-          ctx.restore();
-        });
+      if (st.sessionType !== 'QUALIFYING') {
+        st.cars
+          .filter((c) => c.isPlayer && c.status === 'RACING')
+          .forEach((pCar) => {
+            const ghostProg = ((pCar.splineProgress - pitOffsetProgress) % 1 + 1) % 1;
+            const gp = sampleCircuitSpline(st.circuit.splinePoints, ghostProg);
+            ctx.save();
+            ctx.translate(gp.x, gp.y);
+            ctx.beginPath();
+            ctx.arc(0, 0, 8, 0, Math.PI * 2);
+            ctx.strokeStyle = pCar.teamColor;
+            ctx.setLineDash([3, 3]);
+            ctx.lineWidth = 2;
+            ctx.stroke();
+            ctx.setLineDash([]);
+            ctx.fillStyle = '#F4F6F9';
+            ctx.font = '600 9px "JetBrains Mono", monospace';
+            ctx.textAlign = 'center';
+            ctx.fillText(`PIT ${pCar.driverCode}`, 0, -12);
+            ctx.restore();
+          });
+      }
 
       // 8. Render All Cars (back-to-front, player cars last on top)
       const orderedCars = [...st.cars]
@@ -243,7 +250,6 @@ export const TrackCanvas: React.FC<TrackCanvasProps> = ({
         ctx.save();
         ctx.translate(pos.x, pos.y);
 
-        // Player highlight ring
         if (car.isPlayer || car.carId === st.cameraTargetCarId) {
           ctx.beginPath();
           ctx.arc(0, 0, car.isPlayer ? 12 : 10, 0, Math.PI * 2);
@@ -252,17 +258,15 @@ export const TrackCanvas: React.FC<TrackCanvasProps> = ({
           ctx.stroke();
         }
 
-        // Open-wheel car silhouette aligned to spline tangent
         ctx.save();
         ctx.rotate(pos.angle);
         ctx.fillStyle = car.teamColor;
         ctx.fillRect(-9, -4, 18, 8);
         ctx.fillStyle = car.drsActive ? '#00E5FF' : '#F4F6F9';
-        ctx.fillRect(-10, -5, 3, 10); // Rear wing (flashes cyan when DRS active)
-        ctx.fillRect(7, -4.5, 3, 9); // Front wing
+        ctx.fillRect(-10, -5, 3, 10);
+        ctx.fillRect(7, -4.5, 3, 9);
         ctx.restore();
 
-        // Label for Top 5, Player Cars, or Focused Car
         if (car.isPlayer || car.position <= 3 || car.carId === st.cameraTargetCarId) {
           ctx.fillStyle = 'rgba(11, 14, 20, 0.88)';
           ctx.fillRect(-18, -22, 36, 13);
@@ -280,12 +284,29 @@ export const TrackCanvas: React.FC<TrackCanvasProps> = ({
       });
 
       ctx.restore();
-      rafId = requestAnimationFrame(draw);
+
+      const cameraSettled =
+        Math.abs(targetX - camX) <= 0.05 &&
+        Math.abs(targetY - camY) <= 0.05 &&
+        Math.abs(targetZoom - camZoom) <= 0.002;
+      if (!cameraSettled) {
+        rafId = requestAnimationFrame(draw);
+      }
     };
 
-    rafId = requestAnimationFrame(draw);
+    const scheduleDraw = () => {
+      if (!rafId) {
+        rafId = requestAnimationFrame(draw);
+      }
+    };
+
+    drawRef.current = scheduleDraw;
+    const ro = new ResizeObserver(resize);
+    if (canvas.parentElement) ro.observe(canvas.parentElement);
+    resize();
+
     return () => {
-      cancelAnimationFrame(rafId);
+      if (rafId) cancelAnimationFrame(rafId);
       ro.disconnect();
     };
   }, []);
